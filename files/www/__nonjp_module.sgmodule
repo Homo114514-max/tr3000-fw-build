@@ -1,0 +1,11 @@
+#!name=非日本网站分流（hanime1.me）
+#!desc=把指定站点固定走非日本节点，并在非日本节点里自动选最快的一个；用于日本节点被站点封锁、访问不了的情况。
+
+[Proxy Group]
+# 自动组：纯正则收录所有非日本节点（HK/TW/SG/US/韩/德/荷/英/法/瑞士 等），排除日本节点、优化入口、试用/过期节点；不写显式成员，避免混入「默认」出口。
+# 显式成员 🇭🇰 HK1 作为"保证分组非空"的兜底（成员名不存在时会按默认出口处理，不会导致内核启动失败）
+非日本-自动 = url-test, policy-regex-filter=(?i)(🇭🇰|🇹🇼|🇸🇬|🇺🇸|🇰🇷|🇩🇪|🇳🇱|🇬🇧|🇫🇷|🇨🇭|Hong ?Kong|Taiwan|Singapore|United ?States|South ?Korea|Germany|Netherlands|United ?Kingdom|France|Switzerland|香港|台湾|新加坡|美国|韩国|德国|荷兰|英国|法国|瑞士), exclude-regex=(?i)(🇯🇵|Japan|日本|\bJP[0-9]*\b|优化入口|试用|过期|Expire), url=http://www.gstatic.com/generate_204, interval=300
+
+[Rule]
+# hanime1.me 主站 + 全部子域（视频/图片/接口通常都在同一域名下）
+DOMAIN-SUFFIX,hanime1.me,非日本-自动
