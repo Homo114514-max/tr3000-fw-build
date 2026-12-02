@@ -1,0 +1,10 @@
+{
+  "admin/status/channel_analysis": {
+    "title": "信道分析",
+    "action": {
+      "type": "view",
+      "path": "status/channel_analysis_v2"
+    },
+    "order": 60
+  }
+}
