@@ -1,0 +1,18 @@
+#!name=DMM 专用分流（网页端 + 移动端）
+#!desc=把 DMM 全部域名固定走日本节点，覆盖网页端与安卓 App/登录 WebView。DNS 由客户端内置规则处理（本版本不支持 [Host] 语法，故不写）。
+
+[Proxy Group]
+# 手动选择日本节点（纯正则收录，不会混入「默认」出口；导入后在分组里选 🇯🇵 JP4 [ISP]）
+DMM-日本 = select, policy-regex-filter=(?i)(🇯🇵|Japan|日本|\bJP[0-9]*\b), exclude-regex=(?i)(试用|过期|Expire)
+# 规则实际引用这个隐藏组：当 DMM-日本 当前选中的节点不可用时自动回退到默认出口
+DMM-日本-Fallback = fallback, DMM-日本, PROXY, url=http://www.gstatic.com/generate_204, interval=300, hidden=1
+
+[Rule]
+# ===== DMM 网页端（www.dmm.com / play.dmm.com / www.dmm.co.jp / dmmgames 等全部子域） =====
+DOMAIN-SUFFIX,dmm.com,DMM-日本-Fallback
+DOMAIN-SUFFIX,dmm.co.jp,DMM-日本-Fallback
+DOMAIN-SUFFIX,dmmgames.com,DMM-日本-Fallback
+DOMAIN-SUFFIX,dmmgames.jp,DMM-日本-Fallback
+# ===== DMM 移动端账号/认证与 API 网关（安卓 App 登录跳 WebView） =====
+DOMAIN-SUFFIX,dmm-aias.com,DMM-日本-Fallback
+DOMAIN-SUFFIX,dmmapis.com,DMM-日本-Fallback
