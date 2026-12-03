@@ -1,4 +1,4 @@
-name: Build TR3000 (clone upstream, 2026-12-02)
+name: Build TR3000 (kernel 6.12.118 full)
 
 on:
   workflow_dispatch:
@@ -14,13 +14,21 @@ jobs:
           fetch-depth: 1
           path: buildfiles
 
-      - name: Checkout upstream source (full history)
+      - name: Checkout upstream source (chasey)
         uses: actions/checkout@v4
         with:
           repository: chasey-dev/immortalwrt-mt798x-rebase
           ref: 25.12
           path: source
           fetch-depth: 0
+
+      - name: Checkout ImmortalWrt 25.12 (kernel patches)
+        uses: actions/checkout@v4
+        with:
+          repository: immortalwrt/immortalwrt
+          ref: openwrt-25.12
+          path: iwsrc
+          fetch-depth: 1
 
       - name: Free disk space
         run: |
@@ -35,17 +43,9 @@ jobs:
             gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
             python3-setuptools rsync swig unzip zlib1g-dev file wget
 
-      - name: Verify upstream target
-        run: |
-          cd source
-          grep -n 'cudy_tr3000-v1-mtkuboot' target/linux/mediatek/image/filogic-ext.mk
-          ls -la target/linux/mediatek/dts-ext/mt7981b-cudy-tr3000-v1-mtkuboot.dts
-          git log -1 --oneline
-
       - name: Overlay config and custom files
         run: |
           cp buildfiles/seed.config source/seed.config
-          cp buildfiles/kernel-6.12 source/target/linux/generic/kernel-6.12
           mkdir -p source/files
           cp -a buildfiles/files/. source/files/
           find source/files -type d -exec chmod 755 {} +
@@ -55,8 +55,24 @@ jobs:
           chmod 600 source/files/etc/crontabs/root 2>/dev/null || true
           echo '=== custom files ==='
           find source/files -type f | sort
+
+      - name: Use ImmortalWrt 25.12 kernel 6.12.118 patches
+        run: |
+          rm -rf source/target/linux/generic/backport-6.12 source/target/linux/generic/pending-6.12 source/target/linux/generic/hack-6.12
+          cp iwsrc/target/linux/generic/kernel-6.12 source/target/linux/generic/kernel-6.12
+          cp iwsrc/target/linux/generic/config-6.12 source/target/linux/generic/config-6.12
+          cp -a iwsrc/target/linux/generic/backport-6.12 source/target/linux/generic/
+          cp -a iwsrc/target/linux/generic/pending-6.12 source/target/linux/generic/
+          cp -a iwsrc/target/linux/generic/hack-6.12 source/target/linux/generic/
           echo '=== kernel version ==='
           grep 'LINUX_' source/target/linux/generic/kernel-6.12
+
+      - name: Verify upstream target
+        run: |
+          cd source
+          grep -n 'cudy_tr3000-v1-mtkuboot' target/linux/mediatek/image/filogic-ext.mk
+          ls -la target/linux/mediatek/dts-ext/mt7981b-cudy-tr3000-v1-mtkuboot.dts
+          git log -1 --oneline
 
       - name: Update feeds
         run: |
@@ -70,7 +86,7 @@ jobs:
           MF=package/feeds/packages/ksmbd-tools/Makefile
           sed -i 's/^PKG_VERSION:=3\.5\.6$/PKG_VERSION:=3.5.7/' "$MF"
           sed -i 's/^PKG_HASH:=.*/PKG_HASH:=d8e532b2d032e3f447f3fd19e0f9ea0abeb355285f8d6871ce9036bc6393a5b2/' "$MF"
-          echo '=== ksmbd-tools version after patch ==='
+          echo '=== ksmbd-tools ==='
           grep -E '^(PKG_VERSION|PKG_HASH):=' "$MF"
 
       - name: Apply config and check symbols
@@ -103,13 +119,13 @@ jobs:
         run: |
           MAN=$(ls source/bin/targets/mediatek/filogic/*.manifest | head -1)
           echo "manifest: $MAN"
-          grep -E 'ksmbd-server|kmod-fs-ksmbd|smartmontools|hdparm|usbutils' "$MAN" || true
+          grep -E '^(kernel|ksmbd-server|kmod-fs-ksmbd|smartmontools|hdparm|usbutils|kmod-nft-queue)' "$MAN" || true
 
       - name: Upload firmware artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: tr3000-fw-20261202
+          name: tr3000-fw-kernel612118
           path: |
             source/bin/targets/mediatek/filogic/*.bin
             source/bin/targets/mediatek/filogic/*.manifest
@@ -120,7 +136,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tr3000-build-log-20261202
+          name: tr3000-build-log-kernel612118
           path: |
             source/build.log
             source/.config
