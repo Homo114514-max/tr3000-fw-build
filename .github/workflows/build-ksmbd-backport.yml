@@ -1,0 +1,176 @@
+name: Build TR3000 ksmbd backport (kernel 6.12.116)
+
+# Backport ksmod stable fixes from linux-6.12.117..6.12.120 onto the
+# ImmortalWrt/MTK 6.12.116 tree by adding generic pending-6.12 patches.
+# Deliberately does NOT upgrade the kernel and does NOT touch
+# target/linux/mediatek/patches-6.12.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout build files
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          path: buildfiles
+
+      - name: Checkout upstream source (chasey 25.12)
+        uses: actions/checkout@v4
+        with:
+          repository: chasey-dev/immortalwrt-mt798x-rebase
+          ref: 25.12
+          path: source
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget patch
+
+      - name: Overlay config, custom files and kernel pin 6.12.116
+        run: |
+          cp buildfiles/seed.config source/seed.config
+          cp buildfiles/ksmbd-backport/kernel-6.12-116 source/target/linux/generic/kernel-6.12
+          mkdir -p source/files
+          cp -a buildfiles/files/. source/files/
+          find source/files -type d -exec chmod 755 {} +
+          find source/files -type f -name '*.sh' -exec chmod 755 {} +
+          find source/files -type f -name '*.cgi' -exec chmod 755 {} +
+          chmod 755 source/files/etc/hotplug.d/block/* 2>/dev/null || true
+          chmod 600 source/files/etc/crontabs/root 2>/dev/null || true
+          echo '=== kernel pin (must stay .116) ==='
+          cat source/target/linux/generic/kernel-6.12
+          echo '=== custom files ==='
+          find source/files -type f | sort
+
+      - name: Add ksmbd stable backport patches to pending-6.12
+        run: |
+          set -eu
+          DEST=source/target/linux/generic/pending-6.12
+          N=$(ls buildfiles/ksmbd-backport/patches/*.patch | wc -l)
+          echo "patch files to add: $N"
+          test "$N" -eq 73
+          cp buildfiles/ksmbd-backport/patches/*.patch "$DEST"/
+          echo '=== first / last backport patches ==='
+          ls "$DEST" | grep '^940-ksmbd-' | sort | head -3
+          ls "$DEST" | grep '^940-ksmbd-' | sort | tail -3
+          test "$(ls "$DEST" | grep -c '^940-ksmbd-')" -eq 73
+          echo '=== existing pending patches untouched ==='
+          test -d source/target/linux/mediatek/patches-6.12
+
+      - name: Update feeds
+        run: |
+          cd source
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Update ksmbd-tools to 3.5.7
+        run: |
+          cd source
+          MF=package/feeds/packages/ksmbd-tools/Makefile
+          sed -i 's/^PKG_VERSION:=3\.5\.6$/PKG_VERSION:=3.5.7/' "$MF"
+          sed -i 's/^PKG_HASH:=.*/PKG_HASH:=d8e532b2d032e3f447f3fd19e0f9ea0abeb355285f8d6871ce9036bc6393a5b2/' "$MF"
+          echo '=== ksmbd-tools version after patch ==='
+          grep -E '^(PKG_VERSION|PKG_HASH):=' "$MF"
+
+      - name: Apply config and check symbols
+        run: |
+          cd source
+          cp seed.config .config
+          make defconfig
+          echo '=== 关键配置检查 ==='
+          grep -E 'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_cudy_tr3000-v1-mtkuboot|CONFIG_PACKAGE_kmod-nft-queue|CONFIG_MTK_CONNINFRA_APSOC_MT7981|CONFIG_MTK_CHIP_MT7981|CONFIG_WARP_VERSION|CONFIG_PACKAGE_kmod-mt_wifi|CONFIG_PACKAGE_kmod-warp|CONFIG_PACKAGE_kmod-fs-ksmbd|CONFIG_PACKAGE_ksmbd-server|CONFIG_PACKAGE_smartmontools|CONFIG_PACKAGE_hdparm|CONFIG_PACKAGE_usbutils' .config || true
+          echo '=== 设备数量检查（应为 1） ==='
+          grep -c '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_.*=y' .config || true
+          echo '=== 内核版本检查 ==='
+          grep 'LINUX_' target/linux/generic/kernel-6.12
+
+      - name: Download sources
+        run: |
+          cd source
+          make -j$(nproc) download
+          ls -la dl/linux-6.12.116.tar.xz
+
+      - name: Preflight ksmbd patch series (fail fast, ~2 min)
+        run: |
+          set -o pipefail
+          PENDIR="$PWD/source/target/linux/generic/pending-6.12"
+          rm -rf /tmp/kdry && mkdir -p /tmp/kdry
+          tar xJf source/dl/linux-6.12.116.tar.xz -C /tmp/kdry
+          cd /tmp/kdry/linux-6.12.116
+          for p in $(ls "$PENDIR"/940-ksmbd-*.patch | sort); do
+            echo "=== applying $(basename "$p")"
+            patch -p1 -f -N --no-backup-if-mismatch < "$p" || { echo "PRECHECK FAILED: $p"; exit 1; }
+          done | tee /tmp/preflight.log
+          echo '=== preflight OK: all ksmbd patches apply cleanly ==='
+          rm -rf /tmp/kdry
+
+      - name: Build tools and toolchain
+        run: |
+          cd source
+          set -o pipefail
+          make -j$(nproc) tools/compile toolchain/compile 2>&1 | tee tools.log
+
+      - name: Build target/linux (kernel with ksmbd backports)
+        run: |
+          cd source
+          set -o pipefail
+          make -j$(nproc) target/linux/compile 2>&1 | tee target.log
+
+      - name: Build firmware packages and image
+        run: |
+          cd source
+          set -o pipefail
+          make -j$(nproc) 2>&1 | tee build.log
+
+      - name: Show artifacts
+        if: always()
+        run: ls -la source/bin/targets/mediatek/filogic/ || true
+
+      - name: Verify manifest versions
+        if: success()
+        run: |
+          MAN=$(ls source/bin/targets/mediatek/filogic/*.manifest | head -1)
+          echo "manifest: $MAN"
+          grep -E '^(kernel|ksmbd-server|kmod-fs-ksmbd|smartmontools|hdparm|usbutils|kmod-nft-queue) ' "$MAN" || true
+          echo '=== ksmbd kernel version check ==='
+          grep '^kernel ' "$MAN" | grep -q '6\.12\.116' && echo 'kernel 6.12.116 OK' || { echo 'kernel version mismatch'; exit 1; }
+          grep '^ksmbd-server ' "$MAN" | grep -q '3\.5\.7' && echo 'ksmbd-server 3.5.7 OK' || { echo 'ksmbd-server mismatch'; exit 1; }
+          grep -q '^kmod-fs-ksmbd ' "$MAN" && echo 'kmod-fs-ksmbd OK' || { echo 'kmod-fs-ksmbd missing'; exit 1; }
+
+      - name: Upload firmware
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr3000-fw-ksmbd-backport-612116
+          path: |
+            source/bin/targets/mediatek/filogic/*.bin
+            source/bin/targets/mediatek/filogic/*.manifest
+            source/bin/targets/mediatek/filogic/profiles.json
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr3000-ksmbd-backport-logs
+          path: |
+            source/build.log
+            source/target.log
+            source/tools.log
+            source/.config
+            /tmp/preflight.log
+          if-no-files-found: ignore
