@@ -505,6 +505,7 @@ jobs:
           make -j"$(nproc)" target/linux/compile 2>&1 | tee target.log
 
       - name: Build firmware packages and image
+        id: build_firmware
         run: |
           set -euo pipefail
           cd source
@@ -515,6 +516,7 @@ jobs:
         run: ls -la source/bin/targets/mediatek/filogic/ || true
 
       - name: Validate device images, profiles.json and manifest; write SHA256SUMS and revisions
+        id: validate_firmware
         if: success()
         run: |
           set -euo pipefail
@@ -555,12 +557,13 @@ jobs:
           if not out.is_dir():
               fail(f"missing build output directory: {out}")
 
-          manifest_files = sorted(p for p in out.rglob("*.manifest") if p.is_file())
-          if len(manifest_files) != 1:
-              fail(f"expected exactly one manifest, found {[str(p.relative_to(out)) for p in manifest_files]}")
-          manifest_path = manifest_files[0]
-          if manifest_path.relative_to(out).as_posix() != expected_manifest:
-              fail(f"unexpected manifest path: {manifest_path.relative_to(out)} (expected {expected_manifest})")
+          # The image manifest must be exactly the named regular file at the output root.
+          # Do not scan subdirectories: packages/Packages.manifest is package metadata, not the image manifest.
+          manifest_path = out / expected_manifest
+          if manifest_path.is_symlink() or not manifest_path.is_file():
+              fail(f"missing root manifest regular file: {expected_manifest}")
+          if manifest_path.stat().st_size == 0:
+              fail(f"root manifest is empty: {expected_manifest}")
 
           profiles_path = out / "profiles.json"
           if not profiles_path.is_file():
@@ -639,8 +642,8 @@ jobs:
               # Only the finished artifact actual size and profiles.json sha256 are authoritative here.
               print(f"OK image: {name} | type={want_type} | filesystem={want_fs} | size={size} | sha256={actual_sha}")
 
-          sysup_files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*sysupgrade*.bin") if p.is_file())
-          initr_files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*initramfs*.bin") if p.is_file())
+          sysup_files = sorted(p.name for p in out.glob("*sysupgrade*.bin") if p.is_file())
+          initr_files = sorted(p.name for p in out.glob("*initramfs*.bin") if p.is_file())
           if sysup_files != [expected_sys]:
               fail(f"output must contain exactly one sysupgrade image {expected_sys}; found {sysup_files}")
           if initr_files != [expected_init]:
@@ -763,6 +766,41 @@ jobs:
             done
           } > "$REVISIONS"
           cat "$REVISIONS"
+
+      - name: Stage UNVERIFIED diagnostic after failed validation (DO NOT FLASH)
+        if: ${{ failure() && steps.build_firmware.outcome == 'success' && steps.validate_firmware.outcome == 'failure' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          OUT=source/bin/targets/mediatek/filogic
+          DIAG=source/unverified-612122
+          mkdir -p "$DIAG"
+          for f in \
+            immortalwrt-mediatek-filogic-cudy_tr3000-v1-mtkuboot-initramfs-kernel.bin \
+            immortalwrt-mediatek-filogic-cudy_tr3000-v1-mtkuboot-squashfs-sysupgrade.bin \
+            immortalwrt-mediatek-filogic.manifest \
+            profiles.json; do
+            if [ -f "$OUT/$f" ]; then
+              cp -- "$OUT/$f" "$DIAG/$f"
+            else
+              echo "::warning::UNVERIFIED-DO-NOT-FLASH diagnostic: missing $OUT/$f"
+            fi
+          done
+          echo "::warning::UNVERIFIED-DO-NOT-FLASH: firmware build finished but validation failed; these diagnostic files are unverified and must not be flashed."
+
+      - name: Upload UNVERIFIED-DO-NOT-FLASH diagnostic (3 days, do not flash)
+        if: ${{ failure() && steps.build_firmware.outcome == 'success' && steps.validate_firmware.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: UNVERIFIED-DO-NOT-FLASH-tr3000-chasey-612122-diagnostic
+          path: |
+            source/unverified-612122/immortalwrt-mediatek-filogic-cudy_tr3000-v1-mtkuboot-initramfs-kernel.bin
+            source/unverified-612122/immortalwrt-mediatek-filogic-cudy_tr3000-v1-mtkuboot-squashfs-sysupgrade.bin
+            source/unverified-612122/immortalwrt-mediatek-filogic.manifest
+            source/unverified-612122/profiles.json
+          retention-days: 3
+          if-no-files-found: warn
 
       - name: Upload firmware
         if: success()
