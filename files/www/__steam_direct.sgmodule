@@ -1,0 +1,6 @@
+#!name=Steam 下载直连
+#!desc=只直连 Steam 内容下载与更新服务器；Steam 商店、社区、登录、图片等其他流量保持默认代理。
+
+[Rule]
+DOMAIN-SUFFIX,steamcontent.com,DIRECT
+DOMAIN-SUFFIX,steamserver.net,DIRECT

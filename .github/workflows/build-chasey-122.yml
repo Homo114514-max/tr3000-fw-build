@@ -1,0 +1,786 @@
+name: Build TR3000 chasey 6.12.122
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CHASEY_REPOSITORY: chasey-dev/immortalwrt-mt798x-rebase
+  # 主代理 2026-12-25 已确认 chasey 25.12 的完整提交；checkout ref 与版本断言固定为同一 SHA。
+  CHASEY_REF: "0d8b624d6d33f7ba371086734201870839bef5de"
+  CHASEY_EXPECTED_SHA: "0d8b624d6d33f7ba371086734201870839bef5de"
+  EXPECTED_KERNEL: "6.12.122"
+  EXPECTED_KERNEL_TARBALL_SHA256: "9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+  KSMBD_OLD_VERSION: "3.5.6"
+  KSMBD_OLD_HASH: "8ce27cf947667b634478186aa7ef91fce68461c781d3880693a4639f8fecc397"
+  KSMBD_NEW_VERSION: "3.5.7"
+  KSMBD_NEW_HASH: "d8e532b2d032e3f447f3fd19e0f9ea0abeb355285f8d6871ce9036bc6393a5b2"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout build files
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: buildfiles
+
+      - name: Checkout chasey 25.12 at pinned 0d8b624d (expected 6.12.122)
+        uses: actions/checkout@v4
+        with:
+          repository: chasey-dev/immortalwrt-mt798x-rebase
+          ref: 0d8b624d6d33f7ba371086734201870839bef5de
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify upstream source, kernel 6.12.122 and config pins
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git -C source rev-parse HEAD)"
+          echo "chasey source commit: $HEAD_SHA"
+          git -C source log -1 --format='%H%n%cI%n%s'
+
+          if [ -n "${CHASEY_EXPECTED_SHA:-}" ]; then
+            if [ "$HEAD_SHA" != "$CHASEY_EXPECTED_SHA" ]; then
+              echo "::error::chasey source commit mismatch: got $HEAD_SHA, expected $CHASEY_EXPECTED_SHA"
+              exit 1
+            fi
+            echo "Pinned chasey commit verified: $HEAD_SHA"
+          else
+            if [[ "$CHASEY_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::CHASEY_REF is a full SHA but CHASEY_EXPECTED_SHA is empty"
+              exit 1
+            fi
+            echo "CHASEY_EXPECTED_SHA is empty; using branch $CHASEY_REF plus strict kernel/firmware assertions."
+          fi
+
+          KFILE=source/target/linux/generic/kernel-6.12
+          if [ ! -s "$KFILE" ]; then
+            echo "::error::missing kernel version file: $KFILE"
+            exit 1
+          fi
+          VER_COUNT="$(grep -Ec '^LINUX_VERSION-6\.12[[:space:]]*=' "$KFILE" || true)"
+          if [ "$VER_COUNT" -ne 1 ]; then
+            echo "::error::expected exactly one LINUX_VERSION-6.12 entry in $KFILE, found $VER_COUNT"
+            exit 1
+          fi
+          if ! grep -Eq '^LINUX_VERSION-6\.12[[:space:]]*=[[:space:]]*\.122[[:space:]]*$' "$KFILE"; then
+            echo "::error::upstream kernel is not 6.12.122; refusing to build"
+            grep -E '^LINUX_VERSION-' "$KFILE" || true
+            exit 1
+          fi
+          if ! grep -Eq "^LINUX_KERNEL_HASH-6\.12\.122[[:space:]]*=[[:space:]]*${EXPECTED_KERNEL_TARBALL_SHA256}[[:space:]]*$" "$KFILE"; then
+            echo "::error::6.12.122 kernel tarball hash differs from expected"
+            grep -E '^LINUX_KERNEL_HASH-6\.12\.122' "$KFILE" || true
+            exit 1
+          fi
+          echo "Verified upstream kernel: $(grep -E '^LINUX_VERSION-6\.12' "$KFILE") ; hash ${EXPECTED_KERNEL_TARBALL_SHA256}"
+
+          MTDIR=source/package/mtk/drivers/mt_wifi
+          CFGIN="$MTDIR/config.in"
+          if [ ! -s "$CFGIN" ]; then
+            echo "::error::missing upstream mt_wifi config.in: $CFGIN"
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*config[[:space:]]+MTK_MT_WIFI_MT7981_20261117[[:space:]]*$' "$CFGIN"; then
+            echo "::error::upstream mt_wifi config.in lacks MTK_MT_WIFI_MT7981_20261117"
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*default[[:space:]]+MTK_MT_WIFI_MT7981_20261117[[:space:]]*$' "$CFGIN"; then
+            echo "::error::upstream mt_wifi config.in does not default MT7981 to 20261117"
+            exit 1
+          fi
+          if ! grep -Eq '^[[:space:]]*default[[:space:]]+"?mt7981-fw-20261117"?[[:space:]]+if[[:space:]]+MTK_MT_WIFI_MT7981_20261117[[:space:]]*$' "$CFGIN"; then
+            echo "::error::upstream mt_wifi firmware path default for 20261117 is missing"
+            exit 1
+          fi
+          FW_DIR="$MTDIR/files/mt7981-fw-20261117"
+          if [ ! -d "$MTDIR/files" ] || [ -z "$(find "$MTDIR/files" -type f -size +0c -print -quit)" ]; then
+            echo "::error::upstream package/mtk/drivers/mt_wifi/files/ is missing or has no non-empty payload"
+            exit 1
+          fi
+          if [ ! -d "$FW_DIR" ]; then
+            echo "::error::missing upstream MT7981 firmware directory: $FW_DIR"
+            exit 1
+          fi
+          for f in 7981_WACPU_RAM_CODE_release.bin WIFI_RAM_CODE_MT7981.bin mt7981_patch_e1_hdr.bin; do
+            if [ ! -s "$FW_DIR/$f" ]; then
+              echo "::error::missing upstream MT7981 20261117 firmware payload: $FW_DIR/$f"
+              exit 1
+            fi
+          done
+
+          SEED=buildfiles/seed-612122.config
+          if [ ! -s "$SEED" ]; then
+            echo "::error::missing repository-root seed-612122.config"
+            exit 1
+          fi
+          for line in \
+            'CONFIG_MTK_MT_WIFI_MT7981_20261117=y' \
+            'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981="mt7981-fw-20261117"' \
+            'CONFIG_TARGET_mediatek=y' \
+            'CONFIG_TARGET_mediatek_filogic=y' \
+            'CONFIG_TARGET_MULTI_PROFILE=y' \
+            'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_cudy_tr3000-v1-mtkuboot=y'; do
+            if ! grep -Fxq "$line" "$SEED"; then
+              echo "::error::seed-612122.config missing required pin: $line"
+              exit 1
+            fi
+          done
+          if grep -Eq '^CONFIG_MTK_MT_WIFI_MT7981_(20260601|20250408)=y$|^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981="mt7981-fw-(20260601|20250408)"$' "$SEED"; then
+            echo "::error::seed-612122.config still contains a stale MT7981 firmware pin"
+            exit 1
+          fi
+          echo "Seed and upstream MT7981 firmware pins agree: mt7981-fw-20261117"
+
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget
+
+      - name: Overlay config and custom files
+        run: |
+          set -euo pipefail
+          install -m 0644 buildfiles/seed-612122.config source/seed-612122.config
+          mkdir -p source/files
+          cp -a buildfiles/files/. source/files/
+
+          find source/files -type d -exec chmod 755 {} +
+          find source/files -type f -name '*.sh' -exec chmod 755 {} +
+          find source/files -type f -name '*.cgi' -exec chmod 755 {} +
+          chmod 755 source/files/etc/hotplug.d/block/* 2>/dev/null || true
+          chmod 600 source/files/etc/crontabs/root 2>/dev/null || true
+
+          REPORT=source/report-612122
+          mkdir -p "$REPORT"
+          : > "$REPORT/overlay-permissions.txt"
+          : > "$REPORT/overlay-sha256.txt"
+
+          # Compare and record only entries copied from buildfiles/files.
+          # Upstream may already carry its own files/ tree; those extra files are intentionally left alone.
+          while IFS= read -r rel; do
+            rel="${rel#./}"
+            src="buildfiles/files/$rel"
+            dst="source/files/$rel"
+            if [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then
+              echo "::error::overlay copy mismatch for source file: $rel"
+              exit 1
+            fi
+            mode="$(stat -c '%a' "$dst")"
+            printf '%s %s\n' "$mode" "$rel" >> "$REPORT/overlay-permissions.txt"
+            entry_hash="$(cd source && sha256sum "files/$rel")"
+            printf '%s\n' "$entry_hash" >> "$REPORT/overlay-sha256.txt"
+          done < <(cd buildfiles/files && find . -type f -print | LC_ALL=C sort)
+          sort -o "$REPORT/overlay-permissions.txt" "$REPORT/overlay-permissions.txt"
+
+          # No personal router configuration may be added through this overlay.
+          for forbidden in buildfiles/files/etc/popcat buildfiles/files/etc/ksmbd buildfiles/files/etc/config/ksmbd buildfiles/files/etc/shadow; do
+            if [ -e "$forbidden" ]; then
+              echo "::error::personal router configuration must not be added to the firmware overlay: $forbidden"
+              exit 1
+            fi
+          done
+
+          required_files=(
+            source/files/www/cgi-bin/hddstat.cgi
+            source/files/www/cgi-bin/chan.cgi
+            source/files/www/luci-static/resources/view/status/hdd.js
+            source/files/www/luci-static/resources/view/status/channel_analysis_v2.js
+            source/files/www/__dmm_module.sgmodule
+            source/files/www/__nonjp_module.sgmodule
+            source/files/www/__steam_direct.sgmodule
+            source/files/root/chan-analysis/chan.cgi
+            source/files/root/chan-analysis/channel_analysis_v2.js
+            source/files/usr/bin/ksmbd-watchdog.sh
+            source/files/usr/bin/restore-chan-analysis.sh
+            source/files/usr/bin/restore-iwinfo.sh
+            source/files/usr/bin/scheduled-reboot-3d.sh
+            source/files/etc/hotplug.d/block/20-ksmbd-restart
+            source/files/etc/crontabs/root
+            source/files/usr/share/luci/menu.d/luci-app-chanstat.json
+            source/files/usr/share/luci/menu.d/luci-app-hddstat.json
+          )
+          for f in "${required_files[@]}"; do
+            rel="${f#source/files/}"
+            if [ ! -f "buildfiles/files/$rel" ] || [ ! -f "$f" ]; then
+              echo "::error::missing required overlay source or destination: $rel"
+              exit 1
+            fi
+          done
+
+          # Steam direct module: both download-direct rules must exist.
+          STEAM=source/files/www/__steam_direct.sgmodule
+          for rule in 'DOMAIN-SUFFIX,steamcontent.com,DIRECT' 'DOMAIN-SUFFIX,steamserver.net,DIRECT'; do
+            if ! grep -Fq "$rule" "$STEAM"; then
+              echo "::error::Steam direct module lacks required rule: $rule"
+              exit 1
+            fi
+          done
+
+          # Permission audit for directories and files copied from buildfiles/files only.
+          while IFS= read -r rel; do
+            rel="${rel#./}"
+            [ -n "$rel" ] || rel="."
+            dir_mode="$(stat -c '%a' "source/files/$rel")"
+            if [ "$dir_mode" != "755" ]; then
+              echo "::error::overlay directory is not 0755: source/files/$rel ($dir_mode)"
+              exit 1
+            fi
+          done < <(cd buildfiles/files && find . -type d -print | LC_ALL=C sort)
+
+          while IFS=' ' read -r mode rel; do
+            case "$rel" in
+              *.sh|*.cgi|etc/hotplug.d/block/*)
+                if [ "$mode" != "755" ]; then
+                  echo "::error::overlay executable is not 0755: $rel ($mode)"
+                  exit 1
+                fi
+                ;;
+            esac
+            if [ "$rel" = "etc/crontabs/root" ] && [ "$mode" != "600" ]; then
+              echo "::error::overlay crontab root is not 0600: $rel ($mode)"
+              exit 1
+            fi
+            case "${mode: -1}" in
+              2|3|6|7)
+                echo "::error::overlay file must not be world-writable: $rel ($mode)"
+                exit 1
+                ;;
+            esac
+          done < "$REPORT/overlay-permissions.txt"
+          echo "Overlay: ${#required_files[@]} critical files present, all source overlay files copied byte-for-byte, permissions and Steam direct rules verified."
+
+      - name: Update feeds
+        run: |
+          set -euo pipefail
+          cd source
+          # Sanitize URL userinfo on the stream before it reaches any log.
+          {
+            ./scripts/feeds update -a
+            ./scripts/feeds install -a
+          } 2>&1 | sed -E 's#(https?://|git://)[^/@[:space:]]+@#\1***@#g' | tee report-612122/feeds.log
+
+      - name: Update ksmbd-tools from original 3.5.6 to 3.5.7 (symlink-safe, hash-verified)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          def fail(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              raise SystemExit(1)
+
+          old_version = os.environ["KSMBD_OLD_VERSION"]
+          old_hash = os.environ["KSMBD_OLD_HASH"]
+          new_version = os.environ["KSMBD_NEW_VERSION"]
+          new_hash = os.environ["KSMBD_NEW_HASH"]
+
+          link = Path("source/package/feeds/packages/ksmbd-tools/Makefile")
+          if not link.exists():
+              fail(f"ksmbd-tools Makefile not found at feed package path: {link}")
+          was_symlink = link.is_symlink() or link.resolve() != link.absolute()
+          real = Path(os.path.realpath(link))
+          print(f"ksmbd-tools path: {link} (symlink={was_symlink}) -> {real}")
+          if not real.is_file():
+              fail(f"resolved ksmbd-tools Makefile is not a regular file: {real}")
+          try:
+              real.relative_to(Path("source/feeds/packages").resolve())
+          except ValueError:
+              fail(f"refusing to edit ksmbd-tools Makefile outside feeds/packages: {real}")
+
+          text = real.read_text(encoding="utf-8")
+
+          def get_field(src, name):
+              vals = re.findall(rf"^{re.escape(name)}:=(.*)$", src, flags=re.M)
+              if len(vals) != 1:
+                  fail(f"expected exactly one {name} assignment in {real}, found {len(vals)}")
+              return vals[0].strip()
+
+          orig_version = get_field(text, "PKG_VERSION")
+          orig_hash = get_field(text, "PKG_HASH")
+          orig_release = get_field(text, "PKG_RELEASE")
+          print(f"ksmbd-tools before: version={orig_version} release={orig_release} hash={orig_hash}")
+          if re.fullmatch(r"[0-9]+", orig_release) is None:
+              fail(f"ksmbd-tools PKG_RELEASE is {orig_release!r}, expected a numeric release")
+
+          if orig_version == new_version:
+              if orig_hash != new_hash:
+                  fail(f"ksmbd-tools is already {new_version} but PKG_HASH={orig_hash} != official {new_hash}; refusing to overwrite")
+              action = "preserved-official-3.5.7"
+              print("Already at official 3.5.7 with the expected official hash; no edit performed.")
+          elif orig_version == old_version:
+              if orig_hash != old_hash:
+                  fail(f"original ksmbd-tools {old_version} hash mismatch: {orig_hash} != official {old_hash}; refusing to upgrade")
+              updated, n1 = re.subn(rf"^PKG_VERSION:={re.escape(orig_version)}$", f"PKG_VERSION:={new_version}", text, count=1, flags=re.M)
+              if n1 != 1:
+                  fail("failed to replace the single PKG_VERSION line")
+              updated, n2 = re.subn(rf"^PKG_HASH:={re.escape(orig_hash)}$", f"PKG_HASH:={new_hash}", updated, count=1, flags=re.M)
+              if n2 != 1:
+                  fail("failed to replace the single PKG_HASH line")
+              real.write_text(updated, encoding="utf-8")
+              action = "upgraded-official-3.5.6-to-3.5.7"
+              print(f"Upgraded only PKG_VERSION and PKG_HASH on resolved regular file {real}")
+          else:
+              fail(f"unexpected ksmbd-tools version {orig_version!r}; only {old_version} may be upgraded to {new_version}")
+
+          final_text = link.read_text(encoding="utf-8")
+          final_version = get_field(final_text, "PKG_VERSION")
+          final_hash = get_field(final_text, "PKG_HASH")
+          final_release = get_field(final_text, "PKG_RELEASE")
+          if final_version != new_version or final_hash != new_hash or final_release != orig_release or re.fullmatch(r"[0-9]+", final_release) is None:
+              fail(f"post-check failed via original feed path: version={final_version} release={final_release} hash={final_hash}")
+          if was_symlink and link.resolve() != real:
+              fail("the feed package Makefile symlink target changed; refusing to continue")
+          print(f"ksmbd-tools after (through original path): version={final_version} release={final_release} hash={final_hash}")
+
+          report = Path("source/report-612122")
+          report.mkdir(parents=True, exist_ok=True)
+          (report / "ksmbd-tools-audit.txt").write_text(
+              f"action={action}\noriginal_version={orig_version}\noriginal_release={orig_release}\noriginal_official_hash={orig_hash}\n"
+              f"final_version={final_version}\nfinal_release={final_release}\nfinal_official_hash={final_hash}\n",
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as gh_env:
+              gh_env.write(f"KSMBD_ACTION={action}\n")
+              gh_env.write(f"KSMBD_ORIG_VERSION={orig_version}\n")
+              gh_env.write(f"KSMBD_ORIG_RELEASE={orig_release}\n")
+              gh_env.write(f"KSMBD_ORIG_HASH={orig_hash}\n")
+              gh_env.write(f"KSMBD_FINAL_VERSION={final_version}\n")
+              gh_env.write(f"KSMBD_FINAL_RELEASE={final_release}\n")
+              gh_env.write(f"KSMBD_FINAL_HASH={final_hash}\n")
+          PY
+
+      - name: Apply seed-612122.config and assert required configuration
+        run: |
+          set -euo pipefail
+          cd source
+          cp seed-612122.config .config
+          make defconfig 2>&1 | tee report-612122/defconfig.log
+          cp .config report-612122/config.final
+          cp seed-612122.config report-612122/seed-612122.config
+
+          required=(
+            'CONFIG_TARGET_mediatek=y'
+            'CONFIG_TARGET_mediatek_filogic=y'
+            'CONFIG_TARGET_MULTI_PROFILE=y'
+            'CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_cudy_tr3000-v1-mtkuboot=y'
+            'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
+            'CONFIG_MTK_MT_WIFI_MT7981_20261117=y'
+            'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981="mt7981-fw-20261117"'
+            'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y'
+            'CONFIG_MTK_WIFI_FW_BIN_LOAD=y'
+          )
+          for line in "${required[@]}"; do
+            if ! grep -Fxq "$line" .config; then
+              echo "::error::required config missing or different after make defconfig: $line"
+              exit 1
+            fi
+          done
+
+          # In a multi-profile build a package can legitimately be selected as =m.
+          # Accept =y or =m here; the final per-profile manifest is authoritative for inclusion.
+          required_packages=(
+            kmod-mt_wifi
+            kmod-warp
+            kmod-mediatek_hnat
+            kmod-conninfra
+            kmod-tun
+            kmod-nft-queue
+            kmod-fs-ksmbd
+            kmod-usb-storage-uas
+            ksmbd-server
+            smartmontools
+            block-mount
+            luci-app-ksmbd
+            luci-i18n-ksmbd-zh-cn
+          )
+          for pkg in "${required_packages[@]}"; do
+            if ! grep -Eq "^CONFIG_PACKAGE_${pkg}=(y|m)$" .config; then
+              echo "::error::required package not selected after make defconfig (expected =y or =m; final manifest decides inclusion): CONFIG_PACKAGE_${pkg}"
+              exit 1
+            fi
+          done
+          echo "Package selections after defconfig (y or m accepted; final manifest decides inclusion):"
+          for pkg in "${required_packages[@]}"; do
+            grep -E "^CONFIG_PACKAGE_${pkg}=(y|m)$" .config
+          done
+
+          forbidden=(
+            'CONFIG_MTK_MT_WIFI_MT7981_20260601=y'
+            'CONFIG_MTK_MT_WIFI_MT7981_20250408=y'
+            'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981="mt7981-fw-20260601"'
+            'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981="mt7981-fw-20250408"'
+          )
+          for line in "${forbidden[@]}"; do
+            if grep -Fxq "$line" .config; then
+              echo "::error::stale or conflicting WiFi firmware config survived defconfig: $line"
+              exit 1
+            fi
+          done
+          selected_count="$(grep -Ec '^CONFIG_MTK_MT_WIFI_MT7981_(20250408|20260601|20261117)=y$' .config || true)"
+          if [ "$selected_count" -ne 1 ]; then
+            echo "::error::expected exactly one MT7981 firmware selection in .config, found $selected_count"
+            exit 1
+          fi
+          echo "Verified ${#required[@]} required config symbols and ${#required_packages[@]} package selections (y or m) after make defconfig; final manifest decides inclusion; stale MT7981 pins are absent."
+          echo "Selected WiFi firmware-related configuration:"
+          grep -E '^CONFIG_MTK_MT_WIFI_MT7981|^CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7981|^CONFIG_MTK_MT_WIFI_DRIVER_VERSION' .config | sort || true
+
+      - name: Download sources
+        run: |
+          set -euo pipefail
+          cd source
+          make -j"$(nproc)" download 2>&1 | tee download.log
+
+      - name: Verify downloaded ksmbd-tools 3.5.7 archive by SHA256
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import sys
+          from pathlib import Path
+
+          def fail(msg):
+              print(f"::error::{msg}", file=sys.stderr)
+              raise SystemExit(1)
+
+          want = os.environ["KSMBD_NEW_HASH"]
+          dl = Path("source/dl")
+          if not dl.is_dir():
+              fail("missing source/dl directory after make download")
+          matches = []
+          for path in sorted(dl.iterdir()):
+              if not path.is_file():
+                  continue
+              digest = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              if digest.hexdigest() == want:
+                  matches.append((path, digest.hexdigest()))
+          if len(matches) != 1:
+              names = [p.name for p, _ in matches]
+              fail(f"expected exactly one downloaded ksmbd-tools 3.5.7 archive with official SHA256 {want} under source/dl; matched {names}")
+          archive, actual_sha = matches[0]
+          print(f"ksmbd-tools archive verified by SHA256: {archive.name} ({actual_sha})")
+          with Path("source/report-612122/ksmbd-tools-audit.txt").open("a", encoding="utf-8") as audit:
+              audit.write(f"archive_name={archive.name}\narchive_path=dl/{archive.name}\narchive_sha256={actual_sha}\n")
+          PY
+
+      - name: Build tools and toolchain
+        run: |
+          set -euo pipefail
+          cd source
+          make -j"$(nproc)" tools/compile toolchain/compile 2>&1 | tee tools.log
+
+      - name: Build target/linux (6.12.122 + mt_wifi 20261117)
+        run: |
+          set -euo pipefail
+          cd source
+          make -j"$(nproc)" target/linux/compile 2>&1 | tee target.log
+
+      - name: Build firmware packages and image
+        run: |
+          set -euo pipefail
+          cd source
+          make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Show artifacts
+        if: always()
+        run: ls -la source/bin/targets/mediatek/filogic/ || true
+
+      - name: Validate device images, profiles.json and manifest; write SHA256SUMS and revisions
+        if: success()
+        run: |
+          set -euo pipefail
+          OUT=source/bin/targets/mediatek/filogic
+          REPORT=source/report-612122
+          RELEASE=source/release-612122
+          mkdir -p "$REPORT" "$RELEASE"
+
+          python3 - "$OUT" "$REPORT" <<'PY' 2>&1 | tee "$REPORT/verification.log"
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          def fail(message):
+              print(f"::error::{message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          out = Path(sys.argv[1])
+          report = Path(sys.argv[2])
+          expected_kernel = os.environ["EXPECTED_KERNEL"]
+          expected_device = "cudy_tr3000-v1-mtkuboot"
+          expected_prefix = f"immortalwrt-mediatek-filogic-{expected_device}"
+          expected_init = f"{expected_prefix}-initramfs-kernel.bin"
+          expected_sys = f"{expected_prefix}-squashfs-sysupgrade.bin"
+          expected_manifest = "immortalwrt-mediatek-filogic.manifest"
+          expected_image_limit = 112 * 1024 * 1024
+
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          if not out.is_dir():
+              fail(f"missing build output directory: {out}")
+
+          manifest_files = sorted(p for p in out.rglob("*.manifest") if p.is_file())
+          if len(manifest_files) != 1:
+              fail(f"expected exactly one manifest, found {[str(p.relative_to(out)) for p in manifest_files]}")
+          manifest_path = manifest_files[0]
+          if manifest_path.relative_to(out).as_posix() != expected_manifest:
+              fail(f"unexpected manifest path: {manifest_path.relative_to(out)} (expected {expected_manifest})")
+
+          profiles_path = out / "profiles.json"
+          if not profiles_path.is_file():
+              fail("missing profiles.json in output")
+          try:
+              profiles_doc = json.loads(profiles_path.read_text(encoding="utf-8"))
+          except Exception as exc:
+              fail(f"profiles.json is not valid JSON: {exc}")
+
+          if profiles_doc.get("target") != "mediatek/filogic":
+              fail(f"profiles.json target={profiles_doc.get('target')!r}, expected 'mediatek/filogic'")
+          linux_kernel = profiles_doc.get("linux_kernel")
+          if not isinstance(linux_kernel, dict):
+              fail("profiles.json is missing linux_kernel metadata")
+          if linux_kernel.get("version") != expected_kernel:
+              fail(f"profiles.json linux_kernel.version={linux_kernel.get('version')!r}, expected {expected_kernel!r}")
+          kernel_release = str(linux_kernel.get("release", ""))
+          if re.fullmatch(r"[0-9]+", kernel_release) is None:
+              fail(f"profiles.json linux_kernel.release={kernel_release!r}, expected a numeric release")
+          vermagic = linux_kernel.get("vermagic")
+          if not isinstance(vermagic, str) or re.fullmatch(r"[0-9a-f]{32,64}", vermagic) is None:
+              fail(f"profiles.json linux_kernel.vermagic is not a hex digest: {vermagic!r}")
+
+          profiles_map = profiles_doc.get("profiles")
+          if not isinstance(profiles_map, dict):
+              fail("profiles.json is missing profiles mapping")
+          actual_profile_names = sorted(profiles_map.keys())
+          if actual_profile_names != [expected_device]:
+              fail(f"profiles.json must contain only {expected_device}; got {actual_profile_names}")
+          profile = profiles_map[expected_device]
+          if not isinstance(profile, dict):
+              fail(f"profiles.json entry for {expected_device} is not an object")
+          if profile.get("image_prefix") != expected_prefix:
+              fail(f"profiles.json image_prefix={profile.get('image_prefix')!r}, expected {expected_prefix!r}")
+          limits = profile.get("file_size_limits")
+          if not isinstance(limits, dict) or limits.get("image") != expected_image_limit:
+              fail(f"profiles.json image size limit mismatch; expected {expected_image_limit} (112 MiB UBI), got {limits!r}")
+          supported = profile.get("supported_devices")
+          if not isinstance(supported, list) or "cudy,tr3000-v1-mtkuboot" not in supported:
+              fail(f"profiles.json supported_devices lacks cudy,tr3000-v1-mtkuboot: {supported!r}")
+
+          images = profile.get("images")
+          if not isinstance(images, list) or len(images) != 2:
+              fail(f"expected exactly 2 profile images, got {len(images) if isinstance(images, list) else type(images).__name__}")
+          names = [img.get("name") for img in images if isinstance(img, dict)]
+          if len(names) != 2 or len(set(names)) != 2:
+              fail(f"profile image entries are malformed or duplicated: {names!r}")
+          if set(names) != {expected_init, expected_sys}:
+              fail(f"profile images must be exactly {expected_init} and {expected_sys}; got {names}")
+          by_name = {img["name"]: img for img in images}
+
+          image_specs = {
+              expected_init: ("kernel", "initramfs"),
+              expected_sys: ("sysupgrade", "squashfs"),
+          }
+          for name, (want_type, want_fs) in image_specs.items():
+              image = by_name[name]
+              if image.get("type") != want_type:
+                  fail(f"{name}: profiles.json type={image.get('type')!r}, expected {want_type!r}")
+              if image.get("filesystem") != want_fs:
+                  fail(f"{name}: profiles.json filesystem={image.get('filesystem')!r}, expected {want_fs!r}")
+              path = out / name
+              if not path.is_file():
+                  fail(f"profile image not found in output: {path}")
+              size = path.stat().st_size
+              if size <= 0:
+                  fail(f"profile image is empty: {path}")
+              if image.get("size") != size:
+                  fail(f"{name}: profiles.json size={image.get('size')!r} != actual {size}")
+              if name == expected_sys and size > expected_image_limit:
+                  fail(f"{name}: actual sysupgrade size {size} exceeds 112 MiB UBI limit {expected_image_limit}")
+              actual_sha = digest(path)
+              if image.get("sha256") != actual_sha:
+                  fail(f"{name}: profiles.json sha256={image.get('sha256')!r} != actual {actual_sha}")
+              # sha256_unsigned describes the unsigned input and may legitimately differ from a signed final image.
+              # Only the finished artifact actual size and profiles.json sha256 are authoritative here.
+              print(f"OK image: {name} | type={want_type} | filesystem={want_fs} | size={size} | sha256={actual_sha}")
+
+          sysup_files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*sysupgrade*.bin") if p.is_file())
+          initr_files = sorted(p.relative_to(out).as_posix() for p in out.rglob("*initramfs*.bin") if p.is_file())
+          if sysup_files != [expected_sys]:
+              fail(f"output must contain exactly one sysupgrade image {expected_sys}; found {sysup_files}")
+          if initr_files != [expected_init]:
+              fail(f"output must contain exactly one initramfs image {expected_init}; found {initr_files}")
+          device_bins = sorted(p.name for p in out.glob("immortalwrt-mediatek-filogic-*.bin") if p.is_file())
+          if device_bins != sorted([expected_init, expected_sys]):
+              fail(f"unexpected extra device image(s) in output: {device_bins}")
+
+          manifest_lines = manifest_path.read_text(encoding="utf-8").splitlines()
+          if not manifest_lines:
+              fail("manifest is empty")
+          line_re = re.compile(r"^([A-Za-z0-9][A-Za-z0-9+_.-]*) - (\S+)$")
+          packages = {}
+          for line_no, line in enumerate(manifest_lines, 1):
+              match = line_re.fullmatch(line)
+              if match is None:
+                  fail(f"manifest line {line_no} is not in '<package> - <version>' format: {line!r}")
+              name, version = match.groups()
+              if name in packages:
+                  fail(f"manifest contains duplicate package {name!r} at line {line_no}")
+              packages[name] = version
+
+          expected_kernel_manifest = f"{expected_kernel}~{vermagic}-r{kernel_release}"
+          actual_kernel = packages.get("kernel")
+          if actual_kernel is None:
+              fail("manifest is missing kernel entry")
+          if re.fullmatch(rf"{re.escape(expected_kernel)}~[0-9a-f]{{32,64}}-r[0-9]+", actual_kernel) is None:
+              fail(f"manifest kernel entry has unexpected format/version: {actual_kernel!r}")
+          if actual_kernel != expected_kernel_manifest:
+              fail(f"manifest kernel={actual_kernel!r} does not match profiles.json {expected_kernel_manifest!r}")
+          actual_ksmbd = packages.get("ksmbd-server")
+          if actual_ksmbd is None or re.fullmatch(r"3\.5\.7-r[0-9]+", actual_ksmbd) is None:
+              fail(f"ksmbd-server={actual_ksmbd!r}, expected 3.5.7 with a numeric release (3.5.7-rN)")
+
+          kmod_names = [
+              "kmod-mt_wifi",
+              "kmod-warp",
+              "kmod-mediatek_hnat",
+              "kmod-conninfra",
+              "kmod-tun",
+              "kmod-nft-queue",
+              "kmod-fs-ksmbd",
+              "kmod-usb-storage-uas",
+          ]
+          kmod_generic_re = re.compile(rf"{re.escape(expected_kernel)}(?:\.[A-Za-z0-9.+_~-]+)?-r[0-9]+")
+          for name in kmod_names:
+              actual = packages.get(name)
+              if actual is None:
+                  fail(f"manifest is missing required package: {name}")
+              if name == "kmod-mt_wifi":
+                  if re.fullmatch(rf"{re.escape(expected_kernel)}\.7\.6\.7\.3-r[0-9]+", actual) is None:
+                      fail(f"{name}={actual!r}, expected {expected_kernel}.7.6.7.3-rN (SDK 7.6.7.3, numeric release)")
+              elif kmod_generic_re.fullmatch(actual) is None:
+                  fail(f"{name}={actual!r}, expected kernel prefix {expected_kernel} and numeric release (-rN)")
+
+          for name in ("smartmontools", "block-mount", "luci-app-ksmbd"):
+              if not packages.get(name):
+                  fail(f"manifest is missing required package: {name}")
+          # ext4 is built into the kernel/profile; do not require a standalone ext4 kmod package.
+
+          print("Verified manifest real format '<package> - <version>':")
+          for name in ["kernel", "ksmbd-server", *kmod_names, "smartmontools", "block-mount", "luci-app-ksmbd"]:
+              print(f"  {name} - {packages[name]}")
+          print(f"Manifest package count: {len(packages)}")
+          print(f"profiles.json: target={profiles_doc.get('target')} version_number={profiles_doc.get('version_number')} version_code={profiles_doc.get('version_code')} vermagic={vermagic}")
+          print(f"Manifest SHA256: {digest(manifest_path)}")
+          PY
+
+          INIT=immortalwrt-mediatek-filogic-cudy_tr3000-v1-mtkuboot-initramfs-kernel.bin
+          SYS=immortalwrt-mediatek-filogic-cudy_tr3000-v1-mtkuboot-squashfs-sysupgrade.bin
+          MAN=immortalwrt-mediatek-filogic.manifest
+          cp "$OUT/$INIT" "$OUT/$SYS" "$OUT/$MAN" "$OUT/profiles.json" "$RELEASE/"
+          (
+            cd "$RELEASE"
+            sha256sum "$INIT" "$SYS" "$MAN" "profiles.json" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          ) | tee -a "$REPORT/verification.log"
+          cp "$RELEASE/SHA256SUMS" "$REPORT/SHA256SUMS"
+
+          FEED_LIST="$(awk '$1 ~ /^src-/ {print $2}' source/feeds.conf.default | sort -u)"
+          if [ -z "$FEED_LIST" ]; then
+            echo "::error::no feeds found in source/feeds.conf.default"
+            exit 1
+          fi
+          REVISIONS="$REPORT/source-revisions.txt"
+          {
+            echo "# TR3000 chasey 6.12.122 provenance (public metadata only; no credentials)"
+            echo "generated_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "workflow_repository=${GITHUB_REPOSITORY:-}"
+            echo "workflow_ref=${GITHUB_REF:-}"
+            echo "workflow_sha=${GITHUB_SHA:-}"
+            echo "workflow_run_id=${GITHUB_RUN_ID:-}"
+            echo "buildfiles_checkout_commit=$(git -C buildfiles rev-parse HEAD)"
+            echo "chasey_repository=${CHASEY_REPOSITORY}"
+            echo "chasey_configured_ref=${CHASEY_REF}"
+            echo "chasey_expected_sha=${CHASEY_EXPECTED_SHA:-not-pinned}"
+            echo "chasey_source_commit=$(git -C source rev-parse HEAD)"
+            echo "chasey_source_commit_time=$(git -C source log -1 --format=%cI)"
+            echo "chasey_source_subject=$(git -C source log -1 --format=%s)"
+            echo "kernel_version_line=$(grep -E '^LINUX_VERSION-6\.12[[:space:]]*=' source/target/linux/generic/kernel-6.12 | head -n1)"
+            echo "kernel_hash_line=$(grep -E '^LINUX_KERNEL_HASH-6\.12\.122[[:space:]]*=' source/target/linux/generic/kernel-6.12 | head -n1)"
+            echo "seed_612122_sha256=$(sha256sum source/seed-612122.config | awk '{print $1}')"
+            echo "final_config_sha256=$(sha256sum source/.config | awk '{print $1}')"
+            echo "ksmbd_upgrade_action=${KSMBD_ACTION}"
+            echo "ksmbd_original_version=${KSMBD_ORIG_VERSION}"
+            echo "ksmbd_original_release=${KSMBD_ORIG_RELEASE}"
+            echo "ksmbd_original_official_hash=${KSMBD_ORIG_HASH}"
+            echo "ksmbd_final_version=${KSMBD_FINAL_VERSION}"
+            echo "ksmbd_final_release=${KSMBD_FINAL_RELEASE}"
+            echo "ksmbd_final_official_hash=${KSMBD_FINAL_HASH}"
+            echo "feeds_revisions:"
+            for feed in $FEED_LIST; do
+              feed_dir="source/feeds/$feed"
+              if [ ! -e "$feed_dir/.git" ]; then
+                echo "::error::feed $feed has no git metadata; cannot record revision" >&2
+                exit 1
+              fi
+              feed_rev="$(git -C "$feed_dir" rev-parse HEAD)"
+              echo "  $feed $feed_rev"
+            done
+          } > "$REVISIONS"
+          cat "$REVISIONS"
+
+      - name: Upload firmware
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr3000-fw-chasey-612122
+          path: source/release-612122/
+          if-no-files-found: error
+
+      - name: Upload logs and non-sensitive build metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tr3000-chasey-612122-logs
+          path: |
+            source/build.log
+            source/target.log
+            source/tools.log
+            source/download.log
+            source/report-612122/
+          if-no-files-found: ignore
